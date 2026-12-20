@@ -1,0 +1,10 @@
+hft_cpu: listening on UDP port 62781, waiting for the start of stream
+start of stream
+end of stream
+
+hft_cpu: 61.5 s, 441600 quotes, 17500 orders, 0 dropped, 0 ignored, 0 send errors
+  time: 59.982270 s
+  throughput: 7362 quotes/s, 292 orders/s
+  processing (441600): min 221 ns, mean 1537 ns, median 1410 ns, p99 2670 ns, max 152684 ns
+  latency    (17500): min 7000 ns, mean 14001 ns, median 13131 ns, p99 24811 ns, max 61922 ns
+  csv: cpu_trades.csv (17500 orders), cpu_latency.csv

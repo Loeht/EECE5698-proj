@@ -1,0 +1,41 @@
+make: 'NetLayers/_x.xilinx_u280_gen3x16_xdma_1_202211_1/networklayer.xo' is up to date.
+make: 'Ethernet/_x.xilinx_u280_gen3x16_xdma_1_202211_1/cmac_0.xo' is up to date.
+make -C HFT_kernel/ all DEVICE=xilinx_u280_gen3x16_xdma_1_202211_1
+make[1]: Entering directory '/users/IG_FPGA/xup_vitis_network_example/HFT_kernel'
+/fpga/Xilinx/Vitis/2023.1/bin/v++ -t hw --platform xilinx_u280_gen3x16_xdma_1_202211_1 --save-temps -k krnl_hft -c -o _x.xilinx_u280_gen3x16_xdma_1_202211_1/krnl_hft.xo src/kernel_hft.cpp
+Option Map File Used: '/fpga/Xilinx/Vitis/2023.1/data/vitis/vpp/optMap.xml'
+
+****** v++ v2023.1 (64-bit)
+  **** SW Build 3860322 on 2023-05-04-06:32:48
+    ** Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+    ** Copyright 2022-2023 Advanced Micro Devices, Inc. All Rights Reserved.
+
+INFO: [v++ 60-1306] Additional information associated with this v++ compile can be found at:
+	Reports: /users/IG_FPGA/xup_vitis_network_example/HFT_kernel/_x/reports/krnl_hft
+	Log files: /users/IG_FPGA/xup_vitis_network_example/HFT_kernel/_x/logs/krnl_hft
+Running Dispatch Server on port: 36097
+INFO: [v++ 60-1548] Creating build summary session with primary output /users/IG_FPGA/xup_vitis_network_example/HFT_kernel/_x.xilinx_u280_gen3x16_xdma_1_202211_1/krnl_hft.xo.compile_summary, at Fri Dec 18 13:51:20 2026
+INFO: [v++ 60-1315] Creating rulecheck session with output '/users/IG_FPGA/xup_vitis_network_example/HFT_kernel/_x/reports/krnl_hft/v++_compile_krnl_hft_guidance.html', at Fri Dec 18 13:51:20 2026
+INFO: [v++ 60-895]   Target platform: /opt/xilinx/platforms/xilinx_u280_gen3x16_xdma_1_202211_1/xilinx_u280_gen3x16_xdma_1_202211_1.xpfm
+INFO: [v++ 60-1578]   This platform contains Xilinx Shell Archive '/opt/xilinx/platforms/xilinx_u280_gen3x16_xdma_1_202211_1/hw/hw.xsa'
+INFO: [v++ 74-78] Compiler Version string: 2023.1
+INFO: [v++ 60-585] Compiling for hardware target
+INFO: [v++ 60-423]   Target device: xilinx_u280_gen3x16_xdma_1_202211_1
+INFO: [v++ 60-242] Creating kernel: 'krnl_hft'
+
+===>The following messages were generated while  performing high-level synthesis for kernel: krnl_hft Log file: /users/IG_FPGA/xup_vitis_network_example/HFT_kernel/_x/krnl_hft/krnl_hft/vitis_hls.log :
+INFO: [v++ 204-61] Pipelining loop 'VITIS_LOOP_318_1'.
+INFO: [v++ 200-1470] Pipelining result : Target II = NA, Final II = 1, Depth = 2, loop 'VITIS_LOOP_318_1'
+INFO: [v++ 204-61] Pipelining loop 'VITIS_LOOP_125_1'.
+INFO: [v++ 200-1470] Pipelining result : Target II = NA, Final II = 1, Depth = 3, loop 'VITIS_LOOP_125_1'
+INFO: [v++ 200-789] **** Estimated Fmax: 416.67 MHz
+INFO: [v++ 60-594] Finished kernel compilation
+INFO: [v++ 60-244] Generating system estimate report...
+INFO: [v++ 60-1092] Generated system estimate report: /users/IG_FPGA/xup_vitis_network_example/HFT_kernel/_x/reports/krnl_hft/system_estimate_krnl_hft.xtxt
+WARNING: [v++-17-1525]  
+INFO: [v++ 60-586] Created _x.xilinx_u280_gen3x16_xdma_1_202211_1/krnl_hft.xo
+INFO: [v++ 60-2343] Use the vitis_analyzer tool to visualize and navigate the relevant reports. Run the following command. 
+    vitis_analyzer /users/IG_FPGA/xup_vitis_network_example/HFT_kernel/_x.xilinx_u280_gen3x16_xdma_1_202211_1/krnl_hft.xo.compile_summary 
+INFO: [v++ 60-791] Total elapsed time: 0h 1m 16s
+INFO: [v++ 60-1653] Closing dispatch client.
+make[1]: Leaving directory '/users/IG_FPGA/xup_vitis_network_example/HFT_kernel'

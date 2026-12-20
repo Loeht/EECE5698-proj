@@ -1,0 +1,2 @@
+make all DESIGN=hft INTERFACE=0 DEVICE=xilinx_u280_gen3x16_xdma_1_202211_1
+make all DESIGN=tickgen INTERFACE=0 DEVICE=xilinx_u280_gen3x16_xdma_1_202211_1

@@ -1,0 +1,349 @@
+krnl_hft optimization log
+=========================
+
+Results per version are in optimization_results.csv (one row per version, same version names as below).
+
+Measurement: Vitis HLS 2023.1 C synthesis (make csim / vitis_hls -f hls.tcl), part xcu280-fsvh2892-2L-e,
+target clock 300 MHz (3.333 ns). Timing = latency of one krnl_hft call (one datagram) from the synthesis report,
+min and max; latency_max_ns = latency_max_cycles x 3.333 ns. Every version must still print PASS in the
+testbench (tb/krnl_hft_tb.cpp) before it is recorded.
+
+Area = max(2 x LUTs, FFs), where LUTs counts each DSP as 100 LUTs and each BRAM_18K as 30 LUTs:
+    area = max(2 x (#LUT + 100 x #DSP + 30 x #BRAM), #FF)
+(URAM is not part of the formula; versions 0-4 use 1 URAM, 5-alma-vector uses none.)
+
+
+0-baseline (2026-12-11)
+-----------------------
+Starting point. No optimization pragmas, only interface pragmas; Vitis HLS default behaviour (it pipelines
+some small loops on its own).
+- Datagram bytes copied one at a time into a 128-byte array (buf[n++]).
+- Parser: loop over protobuf fields with a nested loop for Tick.basic, a varint loop for every length, and
+  digit loops for timestamp, price and volume.
+- Strategy: per-stream state in arrays; 16-term moving average re-summed on every Tick; integer divisions for
+  the average and the imbalance percentage.
+- clear: zeroes every per-stream array, including the 256 x 16 history.
+Result: latency 71-6853 cycles (22.8 us worst case), 21533 LUT, 13213 FF, 4 DSP, 7 BRAM -> area 44286.
+
+
+1-flat-parser (2026-12-11)
+--------------------------
+Goal: remove the II violations Vitis HLS reported in the loops it pipelines by default (collect loop II 64,
+clear loop II 8, nested-message loop II 15, varint loop II 2). Code changes only; still no optimization pragmas.
+Wire format changed with this version: the payload is now protobuf Quote { symbol = 1, timestamp = 2,
+AskBid ask = 3, AskBid bid = 4 } with AskBid { price = 1, size = 2 }, one Quote per CSV row carrying both
+sides (0-baseline was measured on the older Tick format, one message per changed side).
+- Collect: the datagram is kept as two 512-bit words (one 1024-bit value) instead of being copied byte by byte
+  into buf[n++]; the byte count comes from counting keep bits. Removes the n++ dependence between bytes.
+- Parser (parse_quote): one flat loop that reads one byte per iteration with a small state machine (tag /
+  length / data). On the ask / bid AskBid it steps inside instead of running a nested loop; "inside an AskBid"
+  is just a byte counter (sub_left != 0) plus which side it is, so no separate in/out flag has to be updated
+  every byte (the first try with a flag and an end position reached only II=2). Digits and the price are
+  accumulated as the bytes go by and stored when a field ends. Lengths are read as one byte (messages are at
+  most 120 bytes), so the varint loop and the separate digit loops are gone.
+- clear: no longer zeroes the 256 x 16 history; resetting `filled` is enough, since a stream only uses its
+  history once all 16 slots were rewritten.
+- Strategy: same rules; now runs once per Quote after updating both sides of the stream's book.
+All default-pipelined loops reach II=1 with no II violations (parse_quote worst case 129 cycles); testbench
+PASS with 2130 orders (10 streams, first 60 s; 44 malformed datagrams dropped).
+Result: latency 37-311 cycles (1.04 us worst case, was 22.8 us), 24323 LUT, 19736 FF, 6 DSP, 7 BRAM
+-> area 50266 (was 44286: +2 DSP and +6.5k FF for the byte-per-clock parser, in exchange for ~22x lower
+worst-case latency).
+
+
+2-dataflow (2026-12-11)
+-----------------------
+Goal: let consecutive datagrams overlap instead of handling each one start to finish before the next.
+- The top function is now a DATAFLOW region of four processes connected by hls::streams, one token per datagram:
+    collect (beats -> 1024-bit message) -> parse (parse_quote + rx/bad counters)
+    -> trade (per-stream book, history, strategy, order counter) -> send (order beat to k2n)
+  Each process owns its own state (static counters / per-stream arrays), so nothing is shared between them.
+- `clear` travels down the pipeline as a flag in the token (collect reads no beats while it is set), so every
+  process sees exactly one token per call and the per-stream reset happens inside trade.
+- Pragmas added: DATAFLOW, plus `stable` on the eight register inputs. Without `stable`, Vitis HLS reports
+  "ap_ctrl_none interface is illegal" (a free-running dataflow region may only have FIFO or stable inputs); the
+  host only changes them while configuring / clearing. Stream depths left at the default (2): each process reads
+  and writes exactly one token per call, so the default-size deadlock warnings (HLS 200-805) do not apply.
+- parse_quote and strategy unchanged.
+Testbench PASS, same 2130 orders; all loops II=1.
+Per process (cycles): collect 1-100, parse 2-132, trade 2-260 (260 = the clear loop; a quote takes at most 78),
+send 1.
+Result: latency 13-268 cycles (893 ns worst case, was 1037 ns), interval 3-261 cycles (a new datagram can enter
+every 3 cycles at best instead of after the previous one finishes), 26986 LUT, 26002 FF, 6 DSP, 7 BRAM
+-> area 55592 (was 50266: +2.7k LUT / +6.3k FF; the inter-process FIFOs alone are 2.1k LUT / 4.1k FF, since raw_s carries the whole 1024-bit
+message, and the per-process control).
+
+
+3-u21-types (2026-12-11)
+------------------------
+Goal: narrower data path for prices and sizes.
+- New types in krnl_hft.cpp: typedef ap_uint<21> price_t (whole cents, max $20971.51) and
+  typedef ap_uint<21> volume_t (shares, max 2097151). Used for the Quote fields, the per-stream book arrays
+  (bid_px / ask_px / bid_sz / ask_sz) and the AskBid being parsed.
+- Prices are now cents instead of x10000 (x10000 would not fit 21 bits: $443.24 = 4432400 > 2097151).
+- Parser: a field's digits are accumulated as one integer and every non-digit (the '.') is skipped, so a price
+  written with exactly 2 decimals reads directly as cents ("429.78" -> 42978). The whole / fraction / decimal
+  count accumulators and the FRAC_SCALE table (x10000 padding) are gone.
+- Wire format: the generator now always writes exactly 2 decimals ("430.20", "429.00"; it used to trim
+  trailing zeros), so messages are 61-64 bytes (still one beat). The CSV reader stores cents and rejects
+  prices with more than 2 decimals or prices / sizes above 21 bits.
+- Units: order price, thresh_px and max_spread_px are cents (default thresh 200 -> 2 = $0.02).
+- Structure, pragmas (DATAFLOW + stable) and strategy rules unchanged from 2-dataflow.
+Testbench PASS with 2150 orders (was 2130: the SMA's integer division by 16 truncates at cent scale instead of
+x10000 scale, so a few comparisons with the threshold land differently; the reference model agrees order for
+order). All loops II=1.
+Per process (cycles): collect 1-100, parse 2-130, trade 2-260 (260 = the clear loop), send 1.
+Result: latency 13-268 cycles (893 ns worst case, unchanged), interval 3-261, clock estimate 2.402 ns,
+25286 LUT, 25019 FF, 1 DSP, 7 BRAM -> area 51192 (was 55592: -5 DSP from dropping the x10000 / fraction-scale
+multiplies, -1.7k LUT, -1.0k FF).
+
+
+4-alma (2026-12-11)
+-------------------
+Strategy change (not an optimization): the moving average is now an ALMA (Arnaud Legoux Moving Average).
+- One ALMA over the last ALMA_WINDOW = 9 quotes (was a 16-quote simple average). Per stream the last 9
+  mid_times_2 values are kept; on every Quote one loop computes ALMA * ALMA_SCALE = sum(ALMA_WEIGHTS[j] * mid[j])
+  as integer multiply-adds. Signal: deviation = mid - ALMA (was mid - SMA); BUY when deviation < -threshold_cents
+  and the bid is heavier, SELL when deviation > +threshold_cents and the ask is heavier; other checks unchanged.
+- Weights w[i] = exp(-(i - m)^2 / (2 s^2)), m = offset * (N - 1), s = N / sigma, with offset 0.85 and sigma 6.0,
+  normalized to integers summing to exactly ALMA_SCALE = 65536 (rounding remainder on the largest weight):
+  1 11 119 804 3485 9685 17260 19722 14449 (oldest .. newest).
+- The table is precomputed offline by tools/alma_weights.py, which writes src/alma_weights.h (macros ALMA_WINDOW,
+  ALMA_OFFSET, ALMA_SIGMA, ALMA_SCALE and the array ALMA_WEIGHTS). The kernel has no exp, no floating point and
+  no division for the average (the old sum / 16 is gone).
+- Testbench: the reference model recomputes the weights from the header's settings with std::exp and fails if
+  they differ from ALMA_WEIGHTS (i.e. if the header was not regenerated), then checks every order.
+Testbench PASS with 1750 orders (was 2150 with the SMA). All loops II=1.
+Per process (cycles): collect 1-100, parse 2-130, trade 2-260 (260 = the clear loop; strategy per quote 4-81,
+was 4-78, for the 9-term multiply-add loop), send 1.
+Result: latency 13-268 cycles (893 ns worst case, unchanged: set by the clear loop), interval 3-261, clock
+estimate 2.402 ns, 25564 LUT, 25418 FF, 2 DSP, 7 BRAM, 1 URAM -> area 51948 (was 51192: +1 DSP for the weight
+multiply, +278 LUT / +399 FF).
+Note: from this version on the strategy differs from 0..3, so order counts are not comparable with earlier rows.
+
+
+5-alma-vector (2026-12-11)
+--------------------------
+Goal: compute the ALMA's 9 weight x price products in parallel with vector math instead of one at a time.
+- Uses hls::vector (hls_vector.h), whose element-wise operators and reductions are unrolled by the library:
+    products = prices * weights;            // 9 multiplies at once
+    alma_scaled = products.reduce_add();    // sum of the 9 products
+  No pragmas were added in krnl_hft.cpp.
+- History: each stream's last 9 mids are one hls::vector<mid_t, 9> (one memory access reads all 9). Instead of a
+  ring buffer, each quote shifts the vector by one and puts the newest mid at the end, so element j always lines
+  up with weight j (history_next and the % ALMA_WINDOW indexing are gone).
+- Weights: a constant vector built from ALMA_WEIGHT_LIST, a new macro in src/alma_weights.h (tools/alma_weights.py
+  now also writes the comma-separated list).
+- Exact-width types: mid_t = ap_uint<22> (bid + ask of two 21-bit prices), alma_term_t = ap_uint<39> (22-bit mid x
+  17-bit weight; the sum stays < 2^38 because the weights sum to 2^16). First try with 64-bit (long long) elements:
+  same latency but 33 DSP, 39402 LUT, 31590 FF (9 parallel 64 x 64 multipliers); exact widths roughly halve that.
+Testbench PASS, same 1750 orders as 4-alma. All loops II=1.
+Per process (cycles): collect 1-100, parse 2-130, trade 2-260 (260 = the clear loop; strategy per quote 4-73,
+was 4-81: the ALMA itself is now a few cycles; the rest of strategy's worst case is mostly the 64-bit division
+for the imbalance percentage), send 1.
+Result: latency 13-268 cycles (893 ns worst case, unchanged: set by the clear loop), interval 3-261, clock
+estimate 2.402 ns, 35309 LUT, 28504 FF, 17 DSP, 16 BRAM, 0 URAM -> area 74978 (was 51948: +15 DSP for 9 parallel
+multipliers instead of 1 shared one, +9.7k LUT, +3.1k FF, and the history split into 9 BRAM banks, one per
+element, so all 9 are read at once; it moved out of the URAM).
+
+
+6-no-division (2026-12-11)
+--------------------------
+Goal: remove the 64-bit division for the book imbalance, the largest remaining cost in strategy after 5.
+- imbalance_percent = (bid_volume - ask_volume) * 100 / (bid_volume + ask_volume) was only compared with
+  P = min_imbalance_percent, so it is now compared by cross-multiplying (total_volume > 0):
+    P > 0:   bid heavier  <=>  difference_x100 >= P * total      ask heavier  <=>  difference_x100 <= -P * total
+    P <= 0:  bid heavier  <=>  difference_x100 > (P - 1) * total ask heavier  <=>  difference_x100 < (1 - P) * total
+  The P <= 0 forms account for C's division rounding toward zero, so the result is identical to the division for
+  every P. Checked against the division on 39.1 million cases (all volumes 0..300 x P -105..105, plus 20 million
+  random 21-bit volumes): 0 mismatches. The testbench reference model still divides; PASS for P = -10, -1, 0,
+  1, 5, 20 (default), 33 and 60.
+- strategy no longer has any division (the ALMA uses no division since 4).
+Testbench PASS, same 1750 orders as 5. All loops II=1.
+Per process (cycles): collect 1-100, parse 2-130, trade 2-260 (260 = the clear loop; strategy per quote 4-40,
+was 4-73), send 1.
+Result: latency 13-268 cycles (893 ns worst case, unchanged: set by the clear loop), interval 3-261, clock
+estimate 2.402 ns, 35422 LUT, 29095 FF, 25 DSP, 16 BRAM -> area 76804 (was 74978: the divider is gone but the
+two 64 x 64-bit multiplies P x total_volume add 8 DSP; values are long long, so the multipliers are full width).
+
+
+7-remove-clear (2026-12-11)
+---------------------------
+Goal: stop the reset path from setting the worst case. The clear loop in trade zeroed the state of all 256
+streams one per cycle (256+ cycles); it only ran at the start of a run, but it was the kernel's longest path, so
+it set latency_max and the interval.
+- Removed the `clear` register and everything behind it: the 256-stream reset loop in trade, the counter resets in
+  parse, the clear flag in the dataflow tokens, and collect's "read nothing while clearing" path. No pragmas
+  changed (the `stable` on clear went with the port).
+- The per-stream state is static and starts at zero when the FPGA is programmed with the xclbin; every run now
+  needs a freshly programmed card (the user never reuses a loaded kernel across runs). hft_host no longer pulses
+  clear and its header / the README say to reprogram (e.g. xbutil reset) before each run.
+- Register map changed: received_count 0x48, order_count 0x58, dropped_count 0x68 (were 0x50 / 0x60 / 0x70);
+  hft_host updated.
+- Testbench: no initial clear call (the C model's statics start at zero, like a freshly programmed FPGA).
+Testbench PASS, same 1750 orders and 44 dropped datagrams. All loops II=1.
+Per process (cycles): collect 35-100, parse 3-130, trade 2-43 (was 2-260), send 1. collect's minimum is now 35
+because there is no longer a 1-cycle "clear, read nothing" path; its maximum 100 is the bound of the beat loop.
+Result: latency 35-134 cycles (447 ns worst case, was 893 ns), interval 36-131 (was 3-261; parse is now the
+slowest process), clock estimate 2.402 ns, 34563 LUT, 27909 FF, 25 DSP, 16 BRAM -> area 75086 (was 76804).
+
+
+8-zero-values (2026-12-11)
+--------------------------
+Goal: all kernel state zeroed at the start of every run (7 relied on reprogramming the FPGA, which XRT skips
+when the same xclbin is already loaded), without bringing back the 256-cycle reset loop.
+- New register run_id (0x48). hft_host reads it and writes run_id + 1 (never 0) at startup, so every run has a
+  new run id. received_count / order_count / dropped_count are back at 0x50 / 0x60 / 0x70.
+- Per stream: stream_run_id[stream] = the run the stream's state belongs to. On a stream's first quote of a new run
+  (stream_run_id != run_id) its book, have_bid/have_ask, history_filled, position and cooldown are zeroed before
+  the quote is used (mid_history is ignored until refilled). One compare per quote, no loop over the streams.
+- parse and trade each remember the run their counters belong to; on a new run_id they restart received / dropped
+  counts, orders_sent and next_order_id (= 1).
+- `stable` added for run_id (like the other register inputs; it changes only between runs).
+- Testbench now plays the whole feed twice in one process, with run_id 1 then 2 and nothing in between; both runs
+  must match the reference exactly (orders, ids, counters). Negative check: with the per-stream zeroing disabled,
+  run 2 fails (1700 orders instead of 1750, starting from run 1's positions).
+Testbench PASS, 1750 orders in each run. All loops II=1.
+Per process (cycles): collect 35-100, parse 3-130, trade 2-46 (was 2-43; strategy 7-43 with the run check),
+send 1.
+Result: latency 35-134 cycles (447 ns worst case, unchanged), interval 36-131, clock estimate 2.402 ns,
+35163 LUT, 28156 FF, 25 DSP, 17 BRAM -> area 76346 (was 75086: +1 BRAM for stream_run_id, +600 LUT, +247 FF).
+
+
+9-vector-history (2026-12-11)
+-----------------------------
+Goal: remove the two 9-step loops in strategy (history shift and the copy into the multiply vector), which took
+22 of strategy's 43 cycles (11 each).
+- The history is now stored in the ALMA vector type itself: mid_history[stream] is an
+  hls::vector<alma_term_t, ALMA_WINDOW> (alma_term_t = ap_uint<39>), so it feeds the multiply directly:
+  products = history * weights. The separate mid_t / history_vector_t types and the copy loop are gone.
+- Vector shift: new helper vector_shift_in(history, newest) moves every element one place toward the front and
+  puts the newest mid at the end, in one step. Its element loop has `#pragma HLS UNROLL`, the same pragma
+  hls::vector uses inside its own element-wise operators (the only pragma added).
+- mid_history is now one 256 x 334-bit memory (8 BRAM, all 9 elements in one word) instead of 9 separate
+  256 x 22-bit banks.
+Testbench PASS, 1750 orders in each of the two runs. All loops II=1.
+Per process (cycles): collect 35-100, parse 3-130, trade 2-22 (was 2-46; strategy 7-19, was 7-43), send 1.
+Result: latency 35-134 cycles (447 ns worst case, unchanged: the kernel's worst case is set by collect + parse),
+interval 36-131, clock estimate 2.402 ns, 26014 LUT, 25991 FF, 17 DSP, 16 BRAM -> area 56388 (was 76346:
+-9.1k LUT, -2.2k FF, -8 DSP, -1 BRAM; the two loops' control and the separate conversion logic are gone, and the
+multiplies now take the stored 39-bit elements directly).
+
+
+10-narrow-imbalance (2026-12-11)
+--------------------------------
+Goal: shrink the imbalance comparison's multipliers (P x total_volume was done on 64-bit long long values).
+- Exact-width types: total_volume = bid + ask volume as ap_uint<22> (volumes are 21 bits),
+  volume_difference_x100 as ap_int<29> (|difference| x 100 < 2^28), P as ap_int<9>; the products are at most
+  9 x 22 bits. The 64-bit bid_volume / ask_volume locals are gone (the volumes are read as volume_t).
+- P = min_imbalance_percent is clamped to -101..101 first. imbalance_percent is always within -100..100, so a P
+  above 101 is never reached (same as 101) and a P below -101 is always reached (same as -101): the clamp changes
+  no result and lets P fit 9 bits.
+- Checked against the original 64-bit division on 19.3 million cases (volumes 0..200 x P -110..110 and extreme P
+  up to +/-2^31, 10 million random 21-bit volumes, the 21-bit maxima): 0 mismatches. Testbench PASS with P = 20
+  (default), -10, 0, 60 and 200.
+Testbench PASS, 1750 orders in each of the two runs. All loops II=1.
+Per process (cycles): collect 35-100, parse 3-130, trade 2-23 (strategy 7-20, was 7-19: one cycle for the clamp),
+send 1.
+Result: latency 35-134 cycles (447 ns worst case, unchanged), interval 36-131, clock estimate 2.402 ns,
+26330 LUT, 25691 FF, 13 DSP, 16 BRAM -> area 56220 (was 56388: -4 DSP, +316 LUT, -300 FF).
+
+
+11-reduce-parse-buffer (2026-12-11)
+-----------------------------------
+Goal: shorten parse's worst case by not walking bytes no valid message can have.
+- The parse loop ran i = MQTTSN_HDR_LEN .. 127 (the full two-beat buffer); it now stops at MQTTSN_MAX_LEN (120),
+  the longest valid MQTT-SN Quote message (trip count 0~113, was 0~121).
+- parse_quote now drops a message whose length byte is above MQTTSN_MAX_LEN, so bytes 120-127 are never left
+  unchecked. Messages of 121-128 bytes were parsed before and are dropped now; the tick generator never sends
+  them (its messages are 61-64 bytes). No pragmas changed.
+Testbench PASS, 1750 orders in each of the two runs, 44 malformed dropped. All loops II=1.
+Per process (cycles): collect 35-100, parse 3-122 (was 3-130), trade 2-23, send 1.
+Result: latency 35-126 cycles (420 ns worst case, was 447 ns), interval 36-123 (was 36-131), clock estimate
+2.402 ns, 26358 LUT, 25690 FF, 13 DSP, 16 BRAM -> area 56276 (was 56220: +28 LUT, -1 FF; within noise).
+
+
+12-trust-length (2026-12-11)
+----------------------------
+Goal: remove collect's keep count. Counting the 64 keep bits of each beat built a 64-adder chain (31-cycle beat
+iteration) that carried the 1024-bit message through every stage; it was half of the kernel's FFs and LUTs.
+- collect no longer reads keep; raw_token has no received_length. parse_quote trusts the MQTT-SN length byte
+  (byte 0) as the message length and only checks it is at least MQTTSN_HDR_LEN and at most MQTTSN_MAX_LEN.
+- Behaviour change: a datagram cut short is no longer detected by comparing its length byte with the bytes
+  received. It is still dropped when the missing bytes (read as zeros) break the protobuf framing, as for every
+  truncated message in the testbench, but that is not guaranteed for every cut. No pragmas changed.
+Testbench PASS, 1750 orders in each of the two runs, 44 malformed dropped (including the truncated ones). All
+loops II=1 (collect's beat loop: iteration latency 2, was 31).
+Per process (cycles): collect 6-71 (was 35-100), parse 3-122, trade 2-23, send 1.
+Result: latency 13-126 cycles (420 ns worst case, unchanged: parse's 122 sets it), interval 7-123 (was 36-123),
+clock estimate 2.402 ns, 23285 LUT, 21562 FF, 13 DSP, 16 BRAM -> area 50130 (was 56276: collect 12759 -> 9722 LUT,
+11476 -> 7355 FF).
+
+
+13-imbalance-division (2026-12-11)
+----------------------------------
+Goal: put the division back into the imbalance (undoing 6-no-division's cross-multiplication), on top of 12.
+- imbalance_percent = volume_difference_x100 / total_volume, C integer division (rounds toward zero), then
+  bid_heavier = imbalance_percent >= min_imbalance_percent, ask_heavier = imbalance_percent <= -min_imbalance_percent.
+- Keeps 10's exact widths for the operands: total_volume ap_uint<22>, volume_difference_x100 ap_int<29>; the
+  quotient is ap_int<8> (always -100..100). The P clamp to -101..101 and the P > 0 / P <= 0 cross-multiply forms
+  are gone (not needed: the quotient is compared with the full int setting). No pragmas changed.
+Testbench PASS, 1750 orders in each of the two runs, 44 malformed dropped. All loops II=1.
+Per process (cycles): collect 6-71, parse 3-122, trade 2-54 (was 2-23: the divider takes ~31 cycles), send 1.
+Result: latency 13-126 cycles (420 ns worst case, unchanged: parse still sets it), interval 7-123, clock estimate
+2.402 ns, 22809 LUT, 21256 FF, 9 DSP, 16 BRAM -> area 48378 (was 50130: -4 DSP, -476 LUT, -306 FF; the sequential
+divider is smaller than the two 9x22-bit multipliers it replaces). trade's own worst case is 31 cycles longer, so
+a quote that triggers the slow path spends longer in trade even though the kernel's overall bound is unchanged.
+
+
+15-stream-control (2026-12-17)
+Goal: functional change, not an optimization: start / end of stream messages, so the kernel waits for the tick
+generator's start and stops at its end (same for the CPU version). Built on 13-imbalance-division.
+- Wire format (mqttsn_tick.h): start = MQTT-SN CONNECT [len][0x04][0x04][0x01][duration 0:2][client id "tickgen"],
+  end = MQTT-SN DISCONNECT [0x02][0x18]. The tick generator sends CONNECT halfway between time 0 and the first quote
+  and DISCONNECT 1 us after the last quote.
+- parse keeps a stream status (0 waiting, 1 streaming, 2 ended; back to 0 on a new run_id). Quotes are passed to
+  trade only while streaming; quotes before the CONNECT or after the DISCONNECT are counted in ignored_count.
+  Control messages are neither received nor dropped.
+- Two new read-only registers appended after dropped_count: stream_status 0x80, ignored_count 0x90 (earlier offsets
+  unchanged). host/hft_host polls stream_status every 1 ms, prints the start / end and exits at the end with the
+  throughput (quotes / start-to-end time).
+- No pragma changes. Testbench: each run now sends 5 quotes before the CONNECT and 5 after the DISCONNECT, checks
+  stream_status 0 -> 1 -> 2 and ignored_count 10, and writes run 1's orders to csim_trades.csv.
+Testbench PASS: 1750 orders in each of the two runs, 44 malformed dropped, 10 ignored.
+Result: latency 13-126 cycles (unchanged), clock estimate 2.402 ns, 23245 LUT / 22572 FF / 9 DSP / 16 BRAM ->
+area 49250 (13: 48378; +436 LUT, +1316 FF for the status logic, the extra counter and the two registers).
+
+
+16-readable-parser (2026-12-18)
+Goal: readability, not speed. parse_quote rewritten with the same algorithm (src/kernel_hft.cpp, and the same
+rewrite in cpu/hft_cpu.c so the two stay line-for-line equal):
+- Named constants for the protobuf wire type and field numbers (mqttsn_tick.h: PB_WIRE_LENGTH_DELIMITED,
+  QUOTE_FIELD_TIMESTAMP / ASK / BID, SIDE_FIELD_PRICE / SIZE), shared by the kernel and the CPU version.
+- The parser state is an enum (EXPECT_TAG, EXPECT_LENGTH, READ_DIGITS) handled in a switch.
+- The two "field runs past its end" checks are one: byte > room, where room is the bytes left in the enclosing
+  message (top level or the ask / bid).
+- The four askbid_* variables are one side_fields struct; copying it into the quote is store_side().
+- bool flags, malformed |= ..., a single final return.
+No pragma changes.
+Testbench PASS: 1750 orders in each of the two runs, identical to 15.
+Result: latency 13-126 cycles, interval 123 (unchanged), clock estimate 2.400 ns, 22644 LUT / 22587 FF / 9 DSP /
+16 BRAM -> area 48048 (15: 49250; parse_quote -601 LUT, +15 FF).
+xclbin not rebuilt yet: the hardware on the cards is still version 15 (same behaviour).
+
+
+17-fixed-settings (2026-12-18)
+Goal: fewer registers. The strategy settings never change at run time, so they are now constants in
+src/strategy_params.h (shared with cpu/hft_cpu.c and the testbench) instead of kernel arguments:
+THRESHOLD_CENTS 2, MIN_IMBALANCE_PERCENT 20, MAX_POSITION 500, ORDER_QUANTITY 100, COOLDOWN_QUOTES 10,
+TRANSMIT_SOCKET 0.
+- Removed arguments: transmit_socket, threshold_cents, min_imbalance_percent, max_position, quantity,
+  cooldown_quotes, max_spread_cents (and their s_axilite / stable pragmas, and the strategy_params struct).
+- Removed the max spread check. It was 0 (off), and the AMD data has wide spreads (median 58 cents, p90 108),
+  so a limit would only block trades without a reason.
+- Remaining registers: run_id 0x10, received_count 0x18, order_count 0x28, dropped_count 0x38,
+  stream_status 0x48, ignored_count 0x58. hft_host still uses the version 15 offsets because the cards still
+  run the version 15 xclbin; update its REG_ values when the xclbin is rebuilt.
+Testbench PASS: 1750 orders in each run, same orders as 16.
+Result: latency 13-126 cycles, interval 123 (unchanged), clock estimate 2.400 ns, 21871 LUT / 22320 FF / 9 DSP /
+16 BRAM -> area 46502 (16: 48048; -773 LUT, -267 FF, mostly the removed registers and the spread check).
